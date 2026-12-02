@@ -37,7 +37,11 @@ docker-compose up -d
 ```
 
 #### Developing
-To rebuild the image this repository should be placed in gobgp/cmd folder
+To rebuild the image this repository should be placed in gobgp/cmd folder of the
+[GoBGP fork](https://github.com/Vadims06/gobgp) checked out at the commit in `GOBGP_REF`.
+
+`tests/protocol_test.py <image> <version> <report-dir>` runs a BGP-LS session against an image
+and checks what it forwards. CI runs it on every push and publishes only a tag that passes it.
 
 
 # Online Resources. Contacts

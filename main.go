@@ -67,6 +67,9 @@ type EbgpMultihopConfigData struct {
 	MultihopTtl uint32 `toml:"multihop-ttl"`
 }
 
+// version is set at build time so a running image names the commit it was built from.
+var version = "dev"
+
 func main() {
 	// Load config from toml file
 	config := &Config{}
@@ -99,6 +102,7 @@ func main() {
 	lvl := &slog.LevelVar{}
 	lvl.Set(slog.LevelInfo)
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: lvl}))
+	logger.Info("bgplswatcher starting", slog.String("version", version))
 
 	// Increase max message size to handle large BGP-LS messages (up to 1GB)
 	// Note: Messages can grow large when GoBGP includes accumulated RIB state or processes
