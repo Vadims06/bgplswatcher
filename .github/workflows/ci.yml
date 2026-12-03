@@ -76,8 +76,9 @@ jobs:
         run: |
           echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login -u "${{ secrets.DOCKERHUB_USERNAME }}" --password-stdin
           docker tag bgplswatcher:candidate "$IMAGE:$GITHUB_REF_NAME"
-          docker push "$IMAGE:$GITHUB_REF_NAME"
-          digest=$(docker inspect --format '{{ index .RepoDigests 0 }}' "$IMAGE:$GITHUB_REF_NAME")
+          # The registry's answer: RepoDigests also lists the local candidate name.
+          digest="$IMAGE@$(docker push "$IMAGE:$GITHUB_REF_NAME" | grep -o 'digest: sha256:[0-9a-f]\{64\}' | cut -d' ' -f2)"
+          test "$digest" != "$IMAGE@"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "$digest" > report/digest.txt
 
