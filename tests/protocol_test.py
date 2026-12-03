@@ -83,15 +83,15 @@ def tlv_cap(code: int, value: bytes) -> bytes:
 class Peer:
     """Holds the TCP session and records every message the router under test sends."""
 
-    def __init__(self) -> None:
+    def __init__(self, open_timeout_sec: float = 30) -> None:
         self.sock = socket.create_connection((FORWARDER_IP, 179), timeout=10)
         self.sock.settimeout(None)  # the reader waits as long as the session lives
         self.received: list[tuple[int, bytes]] = []
         self.sock.sendall(open_message())
         threading.Thread(target=self._read, daemon=True).start()
-        wait_for(lambda: self.has(MSG_OPEN), "OPEN from the forwarder")
+        wait_for(lambda: self.has(MSG_OPEN), "OPEN from the forwarder", open_timeout_sec)
         self.sock.sendall(message(MSG_KEEPALIVE, b""))
-        wait_for(lambda: self.has(MSG_KEEPALIVE), "KEEPALIVE from the forwarder")
+        wait_for(lambda: self.has(MSG_KEEPALIVE), "KEEPALIVE from the forwarder", open_timeout_sec)
 
     def _read(self) -> None:
         buffer = b""
@@ -119,6 +119,16 @@ class Peer:
     def send(self, data: bytes) -> None:
         self.sock.sendall(data)
         self.sock.sendall(message(MSG_KEEPALIVE, b""))
+
+
+def reconnect() -> Peer:
+    """The forwarder refuses connections while it holds the session in Idle after a reset."""
+    for _ in range(10):
+        try:
+            return Peer(open_timeout_sec=3)
+        except (AssertionError, OSError):
+            time.sleep(2)
+    raise AssertionError("the forwarder did not accept a new session")
 
 
 def run(*args: str) -> str:
@@ -179,6 +189,7 @@ def start(image: str, directory: Path) -> None:
   as = {AS_NUMBER}
   router-id = "{FORWARDER_IP}"
   topolograph-watcher-endpoint = "{SINK_IP}:50051"
+  stale_hold_sec = 5
 
 [[neighbors]]
   [neighbors.config]
@@ -232,6 +243,33 @@ def check_session(expected_version: str) -> None:
     peer.send(update_reach(valid[:2] + struct.pack("!H", len(valid) - 4 + 8) + valid[4:]))
     wait_for(lambda: peer.notifications(), "NOTIFICATION after an NLRI length error")
     assert peer.notifications()[0][0] == 3, f"expected UPDATE Message Error, got {peer.notifications()}"
+
+    # The session is gone, yet the forwarded RIB keeps the last topology.
+    held = {NODE_1, NODE_2, NODE_3, PREFIX_1, PREFIX_2, LINK_1_2}
+    wait_for(lambda: session_state() != ESTABLISHED, "session loss")
+    time.sleep(3)
+    expect_forwarded(held, "RIB while the session is down")
+
+    # The session returns without NODE_3; the fallback timer withdraws it, nothing else changes.
+    peer = reconnect()
+    wait_for(lambda: session_state() == ESTABLISHED, "Established again")
+    peer.send(update_reach(node("0000.0000.0001"), node("0000.0000.0002"),
+                           prefix_v4("0000.0000.0001", "10.0.0.1", 32), prefix_v4("0000.0000.0002", "10.0.0.2", 32),
+                           link("0000.0000.0001", "0000.0000.0002", link_id(1, 2))))
+    expect_forwarded({NODE_1, NODE_2, PREFIX_1, PREFIX_2, LINK_1_2}, "withdrawal of NODE_3 by the timer")
+
+    # A dropped TCP connection, then End-of-RIB without PREFIX_2 withdraws only PREFIX_2.
+    # shutdown first: close alone leaves the reader thread's recv() holding the connection
+    peer.sock.shutdown(socket.SHUT_RDWR)
+    peer.sock.close()
+    wait_for(lambda: session_state() != ESTABLISHED, "session loss after TCP drop")
+    expect_forwarded({NODE_1, NODE_2, PREFIX_1, PREFIX_2, LINK_1_2}, "RIB after TCP drop")
+    peer = reconnect()
+    wait_for(lambda: session_state() == ESTABLISHED, "Established after TCP drop")
+    peer.send(update_reach(node("0000.0000.0001"), node("0000.0000.0002"),
+                           prefix_v4("0000.0000.0001", "10.0.0.1", 32), link("0000.0000.0001", "0000.0000.0002", link_id(1, 2))))
+    peer.send(update_unreach())
+    expect_forwarded({NODE_1, NODE_2, PREFIX_1, LINK_1_2}, "withdrawal of PREFIX_2 at End-of-RIB")
 
 
 def main() -> int:

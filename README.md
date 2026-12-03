@@ -11,6 +11,7 @@ Configure via `config.toml`:
   as = 64512
   router-id = "192.168.255.1"
   topolograph-watcher-endpoint = "localhost:50052"
+  stale_hold_sec = 120  # seconds routes of a lost session are kept if no End-of-RIB follows its return
 
 [[neighbors]]
   [neighbors.config]

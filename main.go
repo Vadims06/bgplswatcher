@@ -34,6 +34,8 @@ type GlobalConfigData struct {
 	TopolographWatcherEndpoint string `toml:"topolograph-watcher-endpoint"`
 	// WaitSecBeforeSendTopology delays the first gRPC dial to the watcher so ospfwatcher can bind its port.
 	WaitSecBeforeSendTopology int `toml:"wait_sec_before_send_topology"`
+	// StaleHoldSec is how long routes of a lost session are kept when no End-of-RIB follows the return.
+	StaleHoldSec int `toml:"stale_hold_sec"`
 }
 
 type NeighborEntry struct {
@@ -70,6 +72,8 @@ type EbgpMultihopConfigData struct {
 // version is set at build time so a running image names the commit it was built from.
 var version = "dev"
 
+const defaultStaleHoldSec = 120
+
 func main() {
 	// Load config from toml file
 	config := &Config{}
@@ -96,6 +100,10 @@ func main() {
 	}
 	if config.Global.Config.TopolographWatcherEndpoint == "" {
 		stdlog.Fatal("global.config.topolograph-watcher-endpoint is required")
+	}
+
+	if config.Global.Config.StaleHoldSec == 0 {
+		config.Global.Config.StaleHoldSec = defaultStaleHoldSec
 	}
 
 	// Setup logging - use InfoLevel to avoid verbose byte dumps
@@ -214,6 +222,85 @@ func main() {
 	// Python watcher should subscribe to WatchEvent from bgplswatcher (port 50051) to receive peer events.
 	// No special forwarding needed - events flow through the existing WatchEvent server.
 
+	// getEndpoint is the watcher endpoint that receives a neighbor's paths.
+	getEndpoint := func(neighborIP string) string {
+		clientsMutex.RLock()
+		defer clientsMutex.RUnlock()
+		if endpoint, found := neighborToEndpoint[neighborIP]; found {
+			return endpoint
+		}
+		return globalEndpoint
+	}
+
+	// forwardPath sends one BGP-LS path to the watcher endpoint mapped to its neighbor.
+	forwardPath := func(path *apiutil.Path) bool {
+		var targetClient api.GoBgpServiceClient = globalClient
+		endpoint := globalEndpoint // Default to global endpoint
+		neighborIP := path.PeerAddress.String()
+
+		if neighborIP != "" && neighborIP != "<nil>" {
+			// Try to find neighbor-specific endpoint
+			clientsMutex.RLock()
+			neighborEndpoint, found := neighborToEndpoint[neighborIP]
+			clientsMutex.RUnlock()
+
+			if found {
+				endpoint = neighborEndpoint // Update endpoint for logging
+				// Get or create client for this endpoint
+				client, err := getClientForEndpoint(endpoint)
+				if err != nil {
+					logger.Error("Failed to get client for endpoint", slog.String("endpoint", endpoint), slog.Any("error", err))
+					// Fall back to global client
+					targetClient = globalClient
+					endpoint = globalEndpoint // Reset to global for logging
+				} else {
+					targetClient = client
+				}
+			}
+		}
+
+		// Convert apiutil.Path to api.Path for forwarding
+		apiPath, err := apiutil.NewPath(path.Family, path.Nlri, path.Withdrawal, path.Attrs, time.Unix(path.Age, 0))
+		if err != nil {
+			logger.Error("Failed to convert path", slog.Any("error", err))
+			return false
+		}
+
+		_, err = targetClient.AddPath(context.Background(), &api.AddPathRequest{
+			TableType: api.TableType_TABLE_TYPE_GLOBAL,
+			Path:      apiPath,
+		})
+		if err != nil {
+			logger.Error("Failed to forward BGP-LS path to Topolograph watcher", slog.String("endpoint", endpoint), slog.Any("error", err))
+			return false
+		}
+		return true
+	}
+
+	stale := newStaleTracker()
+	staleHold := time.Duration(config.Global.Config.StaleHoldSec) * time.Second
+	// The timer sweep runs beside the watch callbacks; one order to the watcher keeps
+	// a stale withdrawal from overtaking a fresh announcement of the same route.
+	var forwardMutex sync.Mutex
+
+	// sweepStale withdraws what the returned session did not announce.
+	sweepStale := func(peerAddress string, generation int, reason string) {
+		forwardMutex.Lock()
+		defer forwardMutex.Unlock()
+		paths := stale.Sweep(peerAddress, generation)
+		if len(paths) == 0 {
+			return
+		}
+		forwarded := 0
+		for _, path := range paths {
+			if forwardPath(path) {
+				forwarded++
+			}
+		}
+		logger.Info("Withdrew BGP-LS routes missing after the session returned",
+			slog.String("peer", peerAddress), slog.Int("count", forwarded), slog.String("reason", reason))
+	}
+
 	// Watch for BGP events and forward to Topolograph watcher
 	if err := s.WatchEvent(context.Background(), server.WatchEventMessageCallbacks{
 		OnBestPath: func(paths []*apiutil.Path, timestamp time.Time) {
@@ -222,64 +309,54 @@ func main() {
 			}
 
 			// Forward all BGP-LS paths to Topolograph watcher
+			forwardMutex.Lock()
+			defer forwardMutex.Unlock()
 			forwarded := 0
 			for _, path := range paths {
-				if path.Family.Afi() == uint16(api.Family_AFI_LS) && path.Family.Safi() == uint8(api.Family_SAFI_LS) {
-					// Determine which endpoint to use based on neighbor IP
-					var targetClient api.GoBgpServiceClient = globalClient
-					endpoint := globalEndpoint // Default to global endpoint
-					neighborIP := path.PeerAddress.String()
-
-					if neighborIP != "" && neighborIP != "<nil>" {
-						// Try to find neighbor-specific endpoint
-						clientsMutex.RLock()
-						neighborEndpoint, found := neighborToEndpoint[neighborIP]
-						clientsMutex.RUnlock()
-
-						if found {
-							endpoint = neighborEndpoint // Update endpoint for logging
-							// Get or create client for this endpoint
-							client, err := getClientForEndpoint(endpoint)
-							if err != nil {
-								logger.Error("Failed to get client for endpoint", slog.String("endpoint", endpoint), slog.Any("error", err))
-								// Fall back to global client
-								targetClient = globalClient
-								endpoint = globalEndpoint // Reset to global for logging
-							} else {
-								targetClient = client
-							}
-						}
-					}
-
-					// Convert apiutil.Path to api.Path for forwarding
-					forwardPath, err := apiutil.NewPath(path.Family, path.Nlri, path.Withdrawal, path.Attrs, time.Unix(path.Age, 0))
-					if err != nil {
-						logger.Error("Failed to convert path", slog.Any("error", err))
-						continue
-					}
-
-					_, err = targetClient.AddPath(context.Background(), &api.AddPathRequest{
-						TableType: api.TableType_TABLE_TYPE_GLOBAL,
-						Path:      forwardPath,
-					})
-					if err != nil {
-						logger.Error("Failed to forward BGP-LS path to Topolograph watcher", slog.String("endpoint", endpoint), slog.Any("error", err))
-					} else {
-						forwarded++
-					}
+				if path.Family.Afi() != uint16(api.Family_AFI_LS) || path.Family.Safi() != uint8(api.Family_SAFI_LS) {
+					continue
+				}
+				peerAddress := path.PeerAddress.String()
+				if !stale.Path(peerAddress, getEndpoint(peerAddress), getNlriKey(path), path) {
+					continue
+				}
+				if forwardPath(path) {
+					forwarded++
 				}
 			}
 			if forwarded > 0 {
 				logger.Info("Forwarded BGP-LS paths to Topolograph watcher", slog.Int("count", forwarded))
 			}
 		},
+		OnPathEor: func(path *apiutil.Path, timestamp time.Time) {
+			if path.Family.Afi() != uint16(api.Family_AFI_LS) || path.Family.Safi() != uint8(api.Family_SAFI_LS) {
+				return
+			}
+			sweepStale(path.PeerAddress.String(), 0, "end-of-rib")
+		},
 		OnPeerUpdate: func(peer *apiutil.WatchEventMessage_PeerEvent, timestamp time.Time) {
 			// Peer events are automatically streamed via WatchEvent to any subscribed clients.
 			// Python watcher should subscribe to WatchEvent from bgplswatcher (port 50051) to receive peer events.
 			// Log peer establishment for debugging.
 			if peer != nil && peer.Type == apiutil.PEER_EVENT_STATE {
+				peerIP := peer.Peer.State.NeighborAddress.String()
+				if peer.Peer.State.SessionState != bgp.BGP_FSM_ESTABLISHED {
+					if stale.PeerDown(peerIP) {
+						// The withdrawals of the ended session follow the event; count them once they have arrived.
+						time.AfterFunc(time.Second, func() {
+							if count := stale.StaleCount(peerIP); count > 0 {
+								logger.Info(fmt.Sprintf("BGP-LS session to %s lost; keeping %d routes until it returns", peerIP, count))
+							}
+						})
+					}
+				}
 				if peer.Peer.State.SessionState == bgp.BGP_FSM_ESTABLISHED {
-					peerIP := peer.Peer.State.NeighborAddress.String()
+					generation := stale.PeerUp(peerIP)
+					if count := stale.StaleCount(peerIP); count > 0 {
+						logger.Info("BGP-LS session returned; waiting for End-of-RIB",
+							slog.String("peer", peerIP), slog.Int("stale_routes", count))
+						time.AfterFunc(staleHold, func() { sweepStale(peerIP, generation, "timer") })
+					}
 					tcpPort := peer.Peer.Transport.RemotePort
 					logger.Info("BGP peer session established",
 						slog.String("peer_ip", peerIP),
@@ -288,7 +365,7 @@ func main() {
 				}
 			}
 		},
-	}, server.WatchBestPath(false), server.WatchPeer()); err != nil {
+	}, server.WatchBestPath(false), server.WatchPeer(), server.WatchEor(false)); err != nil {
 		stdlog.Fatal(err)
 	}
 
@@ -391,8 +468,117 @@ func main() {
 	select {}
 }
 
+// getNlriKey is the serialized NLRI, which stays the same across sessions.
+func getNlriKey(path *apiutil.Path) string {
+	raw, err := path.Nlri.Serialize()
+	if err != nil {
+		return path.Nlri.String()
+	}
+	return string(raw)
+}
+
 // newPeerTimers shortens ConnectRetry from GoBGP's 120 s default, so the watcher
 // redials quickly when the router is not up yet. Other timers keep GoBGP defaults.
 func newPeerTimers() *api.Timers {
 	return &api.Timers{Config: &api.TimersConfig{ConnectRetry: 10}}
+}
+
+// staleTracker keeps the routes of a lost BGP-LS session so the watcher is not told
+// that the whole topology went down when only the session did.
+type staleTracker struct {
+	mu    sync.Mutex
+	peers map[string]*peerStale
+}
+
+type peerStale struct {
+	// endpoint is the watcher this peer's paths go to; peers sharing it share routes.
+	endpoint string
+	down     bool
+	// established is true after the first PeerUp, so the start-up states of a peer are not a loss.
+	established bool
+	// generation tells a sweep timer started by an earlier session apart from the current one.
+	generation int
+	routes     map[string]*apiutil.Path
+}
+
+func newStaleTracker() *staleTracker {
+	return &staleTracker{peers: make(map[string]*peerStale)}
+}
+
+func (tracker *staleTracker) peer(peerAddress string) *peerStale {
+	peer, found := tracker.peers[peerAddress]
+	if found {
+		return peer
+	}
+	peer = &peerStale{routes: make(map[string]*apiutil.Path)}
+	tracker.peers[peerAddress] = peer
+	return peer
+}
+
+// PeerDown starts absorbing withdrawals and reports whether the session was up before.
+// Repeated calls keep what is already stale.
+func (tracker *staleTracker) PeerDown(peerAddress string) bool {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	peer := tracker.peer(peerAddress)
+	wasUp := peer.established
+	peer.established = false
+	peer.down = true
+	peer.generation++
+	return wasUp
+}
+
+// PeerUp stops absorbing and returns the generation the fallback sweep must present.
+func (tracker *staleTracker) PeerUp(peerAddress string) int {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	peer := tracker.peer(peerAddress)
+	peer.down = false
+	peer.established = true
+	peer.generation++
+	return peer.generation
+}
+
+// Path reports whether the path must be forwarded now. While the session is down a
+// withdrawal is only remembered; any other path is the watcher's current state for
+// the key, so no peer of the same watcher may withdraw it later.
+func (tracker *staleTracker) Path(peerAddress string, endpoint string, key string, path *apiutil.Path) bool {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	peer := tracker.peer(peerAddress)
+	peer.endpoint = endpoint
+	if peer.down && path.Withdrawal {
+		peer.routes[key] = path
+		return false
+	}
+	for _, other := range tracker.peers {
+		if other.endpoint == endpoint {
+			delete(other.routes, key)
+		}
+	}
+	return true
+}
+
+// StaleCount is the number of routes held back for the peer.
+func (tracker *staleTracker) StaleCount(peerAddress string) int {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	return len(tracker.peer(peerAddress).routes)
+}
+
+// Sweep returns the withdrawals for routes the returned session never announced.
+// Generation 0 skips the timer check, as End-of-RIB is authoritative for any session.
+func (tracker *staleTracker) Sweep(peerAddress string, generation int) []*apiutil.Path {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	peer := tracker.peer(peerAddress)
+	if peer.down || (generation != 0 && generation != peer.generation) {
+		return nil
+	}
+	paths := make([]*apiutil.Path, 0, len(peer.routes))
+	for _, path := range peer.routes {
+		paths = append(paths, path)
+	}
+	peer.routes = make(map[string]*apiutil.Path)
+	return paths
 }
