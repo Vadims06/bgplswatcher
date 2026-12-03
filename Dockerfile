@@ -24,7 +24,8 @@ RUN apk add --no-cache git
 RUN go mod download && go mod tidy
 
 # Build bgplswatcher (force rebuild to ensure latest code)
-RUN CGO_ENABLED=0 GOOS=linux go build -a -o bgplswatcher
+ARG VERSION=dev
+RUN CGO_ENABLED=0 GOOS=linux go build -a -ldflags "-X main.version=${VERSION}" -o bgplswatcher
 
 # Build gobgp CLI (force rebuild to ensure latest code)
 WORKDIR /app/cmd/gobgp
@@ -32,6 +33,14 @@ RUN CGO_ENABLED=0 GOOS=linux go build -a -o gobgp
 
 # Final stage
 FROM alpine:3.18
+
+ARG VERSION=dev
+ARG REVISION=unknown
+ARG GOBGP_REVISION=unknown
+LABEL org.opencontainers.image.version=$VERSION \
+      org.opencontainers.image.revision=$REVISION \
+      org.opencontainers.image.source=https://github.com/Vadims06/bgplswatcher \
+      com.topolograph.gobgp.revision=$GOBGP_REVISION
 
 WORKDIR /app
 

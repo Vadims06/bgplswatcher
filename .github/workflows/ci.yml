@@ -1,0 +1,99 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-publish:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: vadims06/bgplswatcher
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: bgplswatcher
+
+      - name: Read the pinned GoBGP fork revision
+        id: gobgp
+        run: echo "ref=$(cat bgplswatcher/GOBGP_REF)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Vadims06/gobgp
+          ref: ${{ steps.gobgp.outputs.ref }}
+          path: gobgp
+
+      - name: Place the forwarder inside the GoBGP tree
+        run: rsync -a --exclude .git bgplswatcher/ gobgp/cmd/bgplswatcher/
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: gobgp/go.mod
+
+      # The fork's own patches are proven here too, so an upstream rebase cannot drop one silently.
+      - name: Unit tests
+        run: |
+          (cd gobgp && go test ./pkg/packet/bgp/)
+          (cd gobgp/cmd/bgplswatcher && go test ./...)
+
+      - name: Version
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            test -f "bgplswatcher/releases/RELEASE_NOTES_${GITHUB_REF_NAME}.md"
+          else
+            echo "version=dev-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Built once: the image that passes the tests is the image that is published.
+      - name: Build the candidate image
+        run: |
+          docker build -f gobgp/cmd/bgplswatcher/Dockerfile \
+            --build-arg VERSION=${{ steps.version.outputs.version }} \
+            --build-arg REVISION=$GITHUB_SHA \
+            --build-arg GOBGP_REVISION=${{ steps.gobgp.outputs.ref }} \
+            -t bgplswatcher:candidate gobgp
+
+      - name: Check the image names its sources
+        run: |
+          label() { docker inspect --format "{{ index .Config.Labels \"$1\" }}" bgplswatcher:candidate; }
+          test "$(label org.opencontainers.image.revision)" = "$GITHUB_SHA"
+          test "$(label com.topolograph.gobgp.revision)" = "$(git -C gobgp rev-parse HEAD)"
+
+      - name: Protocol test of the candidate
+        run: python3 bgplswatcher/tests/protocol_test.py bgplswatcher:candidate ${{ steps.version.outputs.version }} report/candidate
+
+      - name: Publish the version tag
+        if: github.ref_type == 'tag'
+        id: publish
+        run: |
+          echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login -u "${{ secrets.DOCKERHUB_USERNAME }}" --password-stdin
+          docker tag bgplswatcher:candidate "$IMAGE:$GITHUB_REF_NAME"
+          docker push "$IMAGE:$GITHUB_REF_NAME"
+          digest=$(docker inspect --format '{{ index .RepoDigests 0 }}' "$IMAGE:$GITHUB_REF_NAME")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$digest" > report/digest.txt
+
+      - name: Protocol test of the published digest
+        if: github.ref_type == 'tag'
+        run: |
+          docker rmi bgplswatcher:candidate "$IMAGE:$GITHUB_REF_NAME"
+          docker pull "${{ steps.publish.outputs.digest }}"
+          python3 bgplswatcher/tests/protocol_test.py "${{ steps.publish.outputs.digest }}" "$GITHUB_REF_NAME" report/published
+
+      - name: Move latest to the tested digest
+        if: github.ref_type == 'tag'
+        run: docker buildx imagetools create -t "$IMAGE:latest" "${{ steps.publish.outputs.digest }}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: protocol-test-report
+          path: report/
