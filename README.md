@@ -51,3 +51,6 @@ and checks what it forwards. CI runs it on every push and publishes only a tag t
 * MCP: https://github.com/Vadims06/topolograph-mcp-server
 * OSPFWatcher: https://github.com/Vadims06/ospfwatcher
 * ISISWatcher: https://github.com/Vadims06/isiswatcher
+
+## License
+[MIT](LICENSE). The program is built together with [GoBGP](https://github.com/osrg/gobgp), which is under the Apache License 2.0.
